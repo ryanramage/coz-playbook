@@ -1,0 +1,128 @@
+--- offwaketime.py.orig
++++ offwaketime.py
+@@ -151,10 +151,19 @@
+     u32 w_tgid;
+ };
+ BPF_HASH(counts, struct key_t);
++BPF_HASH(wakes, struct key_t);  // local: number of blocks, not only total time
+ 
+-// Key of this hash is PID of waiting Process,
+-// value is timestamp when it went into waiting
+-BPF_HASH(start, u32);
++// Key of this hash is PID of waiting Process, value is when it went into
++// waiting and (local) its stacks and comm then: in the sched_switch raw
++// tracepoint, current is the task switching out, so its stacks must be taken
++// at switch-out, not at switch-in.
++struct start_t {
++    u64 ts;
++    s64 k_stack_id;
++    s64 u_stack_id;
++    char comm[TASK_COMM_LEN];
++};
++BPF_HASH(start, u32, struct start_t);
+ 
+ struct wokeby_t {
+     char name[TASK_COMM_LEN];
+@@ -194,12 +203,17 @@
+     // PID and TGID of the previous Process (Process going into waiting)
+     u32 pid = p->pid;
+     u32 tgid = p->tgid;
+-    u64 *tsp;
++    struct start_t *stp;
+     u64 ts = bpf_ktime_get_ns();
+ 
+     // Record timestamp for the previous Process (Process going into waiting)
+     if ((THREAD_FILTER) && (STATE_FILTER)) {
+-        start.update(&pid, &ts);
++        struct start_t st = {};
++        st.ts = ts;
++        st.k_stack_id = KERNEL_STACK_GET;
++        st.u_stack_id = USER_STACK_GET;
++        bpf_get_current_comm(&st.comm, sizeof(st.comm));
++        start.update(&pid, &st);
+     }
+ 
+     // Calculate current Process's wait time by finding the timestamp of when
+@@ -207,27 +221,29 @@
+     // pid and tgid are now the PID and TGID of the current (waking) Process.
+     pid = n->pid;
+     tgid = n->tgid;
+-    tsp = start.lookup(&pid);
+-    if (tsp == 0) {
++    stp = start.lookup(&pid);
++    if (stp == 0) {
+         // Missed or filtered when the Process went into waiting
+         return 0;
+     }
+-    u64 delta = ts - *tsp;
+-    start.delete(&pid);
+-    delta = delta / 1000;
+-    if ((delta < MINBLOCK_US) || (delta > MAXBLOCK_US)) {
+-        return 0;
+-    }
++    u64 delta = ts - stp->ts;
+ 
+     // create map key
+     struct key_t key = {};
+     struct wokeby_t *woke;
+ 
+-    bpf_get_current_comm(&key.target, sizeof(key.target));
++    __builtin_memcpy(&key.target, stp->comm, TASK_COMM_LEN);
+     key.t_pid = pid;
+     key.t_tgid = tgid;
+-    key.t_k_stack_id = KERNEL_STACK_GET;
+-    key.t_u_stack_id = USER_STACK_GET;
++    key.t_k_stack_id = stp->k_stack_id;
++    key.t_u_stack_id = stp->u_stack_id;
++    start.delete(&pid);
++
++    delta = delta / 1000;
++    if ((delta < MINBLOCK_US) || (delta > MAXBLOCK_US)) {
++        wokeby.delete(&pid);
++        return 0;
++    }
+ 
+     woke = wokeby.lookup(&pid);
+     if (woke) {
+@@ -240,6 +256,7 @@
+     }
+ 
+     counts.increment(key, delta);
++    wakes.increment(key);
+     return 0;
+ }
+ """
+@@ -271,14 +288,14 @@
+     return oncpu(ctx, prev, next);
+ }
+ 
+-RAW_TRACEPOINT_PROBE(sched_wakeup)
++RAW_TRACEPOINT_PROBE(sched_waking)  // local: fires in waker context
+ {
+     // TP_PROTO(struct task_struct *p)
+     struct task_struct *p = (struct task_struct *)ctx->args[0];
+     return waker(ctx, p);
+ }
+ """
+-is_supported_raw_tp = BPF.support_raw_tracepoint()
++is_supported_raw_tp = True  # local: bcc reads 0 for bpf_get_raw_tracepoint under kptr_restrict=2 and misdetects
+ if is_supported_raw_tp:
+     bpf_text += bpf_text_raw_tp
+ else:
+@@ -372,6 +389,7 @@
+ missing_stacks = 0
+ has_enomem = False
+ counts = b.get_table("counts")
++wakes = b.get_table("wakes")  # local
+ stack_traces = b.get_table("stack_traces")
+ need_delimiter = args.delimited and not (args.kernel_stacks_only or
+                                          args.user_stacks_only)
+@@ -428,7 +446,7 @@
+                 line.extend([b.sym(addr, k.w_tgid).decode('utf-8', 'replace')
+                     for addr in reversed(list(waker_user_stack))])
+         line.append(k.waker.decode('utf-8', 'replace'))
+-        print("%s %d" % (";".join(line), v.value))
++        print("%s %d %d" % (";".join(line), v.value, wakes[k].value))  # local: + count
+     else:
+         # print wakeup name then stack in reverse order
+         print("    %-16s %s %s" % ("waker:", k.waker.decode('utf-8', 'replace'), k.w_pid))

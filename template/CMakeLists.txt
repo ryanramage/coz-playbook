@@ -21,6 +21,12 @@ set_target_properties(
   C_STANDARD 11
 )
 
+# Frame pointers, so that tools/offwake.sh (BPF) and perf can walk user
+# stacks. Build the module's sources and libuv the same way.
+if(NOT MSVC)
+  target_compile_options(bench PRIVATE -fno-omit-frame-pointer)
+endif()
+
 # TODO: add the module's sources or link its static library target, e.g.
 #   target_sources(bench PRIVATE ../src/module.c)
 #   target_include_directories(bench PRIVATE ../include)
