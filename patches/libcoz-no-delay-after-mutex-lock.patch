@@ -1,0 +1,37 @@
+diff --git a/libcoz/libcoz.cpp b/libcoz/libcoz.cpp
+index a998df7..37d1c29 100644
+--- a/libcoz/libcoz.cpp
++++ b/libcoz/libcoz.cpp
+@@ -441,7 +441,9 @@ extern "C" {
+   int pthread_mutex_lock(pthread_mutex_t* mutex) {
+     if(initialized) profiler::get_instance().pre_block();
+     int result = real::pthread_mutex_lock(mutex);
+-    if(initialized) profiler::get_instance().post_block(true);
++    // Don't pay delays with the mutex held: other threads would lose real time
++    // waiting on it that is never accounted for.
++    if(initialized) profiler::get_instance().post_block(true, false);
+ 
+     return result;
+   }
+diff --git a/libcoz/profiler.h b/libcoz/profiler.h
+index 96b5e7b..29bdaa9 100644
+--- a/libcoz/profiler.h
++++ b/libcoz/profiler.h
+@@ -194,7 +194,7 @@ public:
+   }
+ 
+   /// Call after unblocking. If by_thread is true, delays will be skipped
+-  void post_block(bool skip_delays) {
++  void post_block(bool skip_delays, bool process = true) {
+     thread_state* state = get_thread_state();
+     if(!state)
+       return;
+@@ -213,7 +213,7 @@ public:
+ #ifndef __APPLE__
+     // On Linux, process any samples that accumulated while this thread was
+     // blocked to bring its delay counters up to date (BCOZ fix).
+-    if(_experiment_active) {
++    if(process && _experiment_active) {
+       process_samples(state);
+     }
+ #endif
